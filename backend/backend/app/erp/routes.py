@@ -1,5 +1,5 @@
 
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -19,29 +19,59 @@ class CreateOrderInput(BaseModel):
 def build_router(get_db):
     router = APIRouter(prefix="/api")
 
-    @router.post("/orders")
-    def create_order(
-        request: CreateOrderInput,
-        db=Depends(get_db),
-    ):
-        quantities = {}
+    @router.get("/products")
+    def get_products(db=Depends(get_db)):
+        rows = db.execute("""
+            SELECT p.id, p.name, p.description, p.category,
+                   p.price, p.image_url, p.min_players,
+                   p.max_players, p.min_age, p.play_time_minutes,
+                   p.difficulty, p.mechanics, i.stock_quantity
+            FROM products p
+            JOIN inventory i ON i.product_id = p.id
+            ORDER BY p.name
+        """).fetchall()
+        return [dict(row) for row in rows]
 
+    @router.get("/products/{product_id}")
+    def get_product(product_id: UUID, db=Depends(get_db)):
+        row = db.execute("""
+            SELECT p.*, i.stock_quantity
+            FROM products p
+            JOIN inventory i ON i.product_id = p.id
+            WHERE p.id = %s
+        """, (product_id,)).fetchone()
+
+        if not row:
+            raise HTTPException(404, "Product not found")
+
+        return dict(row)
+
+    @router.post("/orders")
+    def create_order(request: CreateOrderInput, db=Depends(get_db)):
+        customer = db.execute("""
+            SELECT id, customer_group
+            FROM customers
+            WHERE id = %s
+        """, (request.customer_id,)).fetchone()
+
+        if not customer:
+            raise HTTPException(404, "Customer not found")
+
+        quantities = {}
         for item in request.items:
-            key = item.product_id
-            quantities[key] = quantities.get(key, 0) + item.quantity
+            quantities[item.product_id] = (
+                quantities.get(item.product_id, 0) + item.quantity
+            )
 
         total = Decimal("0.00")
         order_items = []
 
         for product_id, quantity in quantities.items():
-            product = db.execute(
-                """
+            product = db.execute("""
                 SELECT id, price
                 FROM products
                 WHERE id = %s
-                """,
-                (product_id,),
-            ).fetchone()
+            """, (product_id,)).fetchone()
 
             if not product:
                 raise HTTPException(404, "Product not found")
@@ -49,165 +79,120 @@ def build_router(get_db):
             price = Decimal(str(product["price"]))
             line_total = price * quantity
             total += line_total
+            order_items.append((product_id, quantity, price))
 
-            order_items.append(
-                (product_id, quantity, price, line_total)
-            )
+        group = customer["customer_group"]
+        discount_rate = {
+            "regular": Decimal("0.05"),
+            "vip": Decimal("0.10"),
+        }.get(group, Decimal("0"))
 
-        order = db.execute(
-            """
-            INSERT INTO orders (customer_id, total_amount)
-            VALUES (%s, %s)
-            RETURNING id, customer_id, status,
-                      payment_status, total_amount, created_at
-            """,
-            (request.customer_id, total),
-        ).fetchone()
+        discount = (total * discount_rate).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        final_total = total - discount
 
-        for product_id, quantity, price, line_total in order_items:
-            db.execute(
-                """
+        order = db.execute("""
+            INSERT INTO orders
+                (customer_id, status, payment_status,
+                 total_amount, discount_amount)
+            VALUES (%s, 'pending', 'pending', %s, %s)
+            RETURNING *
+        """, (request.customer_id, final_total, discount)).fetchone()
+
+        for product_id, quantity, price in order_items:
+            db.execute("""
                 INSERT INTO order_items
-                    (order_id, product_id, quantity,
-                     unit_price, line_total)
-                VALUES (%s, %s, %s, %s, %s)
-                """,
-                (
-                    order["id"],
-                    product_id,
-                    quantity,
-                    price,
-                    line_total,
-                ),
-            )
+                    (order_id, product_id, quantity, unit_price)
+                VALUES (%s, %s, %s, %s)
+            """, (order["id"], product_id, quantity, price))
 
         return dict(order)
 
     @router.post("/orders/{order_id}/pay")
     def pay_order(order_id: UUID, db=Depends(get_db)):
-        order = db.execute(
-            """
+        order = db.execute("""
             SELECT id, status, payment_status
             FROM orders
             WHERE id = %s
             FOR UPDATE
-            """,
-            (order_id,),
-        ).fetchone()
+        """, (order_id,)).fetchone()
 
         if not order:
             raise HTTPException(404, "Order not found")
 
         if order["payment_status"] == "paid":
-            return {
-                "message": "Order already paid",
-                "order_id": str(order_id),
-            }
+            return {"message": "Order already paid"}
 
         if order["status"] == "cancelled":
             raise HTTPException(400, "Order is cancelled")
 
-        items = db.execute(
-            """
+        items = db.execute("""
             SELECT product_id, quantity
             FROM order_items
             WHERE order_id = %s
             ORDER BY product_id
-            """,
-            (order_id,),
-        ).fetchall()
+        """, (order_id,)).fetchall()
 
         if not items:
             raise HTTPException(400, "Order has no items")
 
         for item in items:
-            stock = db.execute(
-                """
+            stock = db.execute("""
                 SELECT stock_quantity
                 FROM inventory
                 WHERE product_id = %s
                 FOR UPDATE
-                """,
-                (item["product_id"],),
-            ).fetchone()
+            """, (item["product_id"],)).fetchone()
 
-            if not stock:
-                raise HTTPException(404, "Inventory record not found")
-
-            if stock["stock_quantity"] < item["quantity"]:
-                raise HTTPException(
-                    409,
-                    "Not enough stock for product "
-                    + str(item["product_id"]),
-                )
+            if not stock or stock["stock_quantity"] < item["quantity"]:
+                raise HTTPException(409, "Insufficient stock")
 
         for item in items:
-            db.execute(
-                """
+            db.execute("""
                 UPDATE inventory
-                SET stock_quantity = stock_quantity - %s
+                SET stock_quantity = stock_quantity - %s,
+                    updated_at = NOW()
                 WHERE product_id = %s
-                """,
-                (item["quantity"], item["product_id"]),
-            )
+            """, (item["quantity"], item["product_id"]))
 
-        db.execute(
-            """
+        db.execute("""
             UPDATE orders
             SET payment_status = 'paid',
                 status = 'paid',
-                paid_at = NOW()
+                updated_at = NOW()
             WHERE id = %s
-            """,
-            (order_id,),
-        )
+        """, (order_id,))
 
         return {
             "message": "Payment successful",
             "order_id": str(order_id),
-            "status": "paid",
+            "status": "paid"
         }
 
     @router.get("/orders")
     def get_orders(db=Depends(get_db)):
-        rows = db.execute(
-            """
-            SELECT id, customer_id, status, payment_status,
-                   total_amount, created_at
-            FROM orders
-            ORDER BY created_at DESC
-            """
-        ).fetchall()
-
+        rows = db.execute("""
+            SELECT * FROM orders ORDER BY created_at DESC
+        """).fetchall()
         return [dict(row) for row in rows]
 
     @router.get("/orders/{order_id}")
     def get_order(order_id: UUID, db=Depends(get_db)):
-        order = db.execute(
-            """
-            SELECT id, customer_id, status, payment_status,
-                   total_amount, created_at, paid_at
-            FROM orders
-            WHERE id = %s
-            """,
-            (order_id,),
-        ).fetchone()
+        order = db.execute("""
+            SELECT * FROM orders WHERE id = %s
+        """, (order_id,)).fetchone()
 
         if not order:
             raise HTTPException(404, "Order not found")
 
-        items = db.execute(
-            """
-            SELECT product_id, quantity, unit_price, line_total
-            FROM order_items
-            WHERE order_id = %s
-            """,
-            (order_id,),
-        ).fetchall()
+        items = db.execute("""
+            SELECT * FROM order_items WHERE order_id = %s
+        """, (order_id,)).fetchall()
 
         result = dict(order)
         result["items"] = [dict(item) for item in items]
-
         return result
 
     return router
+
